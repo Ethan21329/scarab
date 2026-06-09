@@ -29,6 +29,7 @@
  ***************************************************************************************/
 
 #include "dcache_stage.h"
+#include "dcache_3c.h"
 
 #include "globals/assert.h"
 #include "globals/global_defs.h"
@@ -76,6 +77,7 @@ static inline void dcache_stage_remove_src_op(Stage_Data* src_sd, int ii);
 
 static inline void dcache_cacheline_hit(Op* op, Addr line_addr, Dcache_Data* line);
 static inline void dcache_cacheline_miss(Op* op, Addr line_addr);
+static inline Dcache_Data* victim_cache_access(Op* op, Addr* line_addr);
 
 static inline void dcache_fill_wp_collect_stats(Dcache_Data* line, Mem_Req* req);
 static inline void dcache_hit_wp_collect_stats(Dcache_Data* line, Op* op);
@@ -106,6 +108,7 @@ void init_dcache_stage(uns8 proc_id, const char* name) {
 
   /* initialize the cache structure */
   init_cache(&dc->dcache, "DCACHE", DCACHE_SIZE, DCACHE_ASSOC, DCACHE_LINE_SIZE, sizeof(Dcache_Data), DCACHE_REPL);
+  dcache_3c_init(dc->dcache.num_lines);
   reset_dcache_stage();
 
   dc->ports = (Ports*)malloc(sizeof(Ports) * DCACHE_BANKS);
@@ -120,6 +123,10 @@ void init_dcache_stage(uns8 proc_id, const char* name) {
   if (DC_PREF_CACHE_ENABLE)
     init_cache(&dc->pref_dcache, "DC_PREF_CACHE", DC_PREF_CACHE_SIZE, DC_PREF_CACHE_ASSOC, DCACHE_LINE_SIZE,
                sizeof(Dcache_Data), DCACHE_REPL);
+
+  if (VICTIM_CACHE_ENABLE)
+    init_cache(&dc->victim_cache, "VICTIM_CACHE", VICTIM_CACHE_SIZE * DCACHE_LINE_SIZE, VICTIM_CACHE_SIZE,
+               DCACHE_LINE_SIZE, sizeof(Dcache_Data), REPL_TRUE_LRU);
 
   memset(dc->rand_wb_state, 0, NUM_ELEMENTS(dc->rand_wb_state));
 }
@@ -265,6 +272,11 @@ void update_dcache_stage(Stage_Data* src_sd) {
     // if the data hits dc_pref_cache then insert to the dcache immediately
     if (DC_PREF_CACHE_ENABLE && !line) {
       line = dc_pref_cache_access(op);
+    }
+
+    // if the data hits the victim cache, swap it into the dcache
+    if (VICTIM_CACHE_ENABLE && !line) {
+      line = victim_cache_access(op, &line_addr);
     }
 
     op->oracle_info.dcmiss = FALSE;
@@ -533,6 +545,66 @@ static inline Flag dcache_miss_new_mem_req(Op* op, Addr line_addr, Mem_Req_Type 
                      DCACHE_CYCLES - 1 + op->inst_info->extra_ld_latency, op, dcache_fill_line, op->unique_num, 0);
 }
 
+/*
+ * Check victim cache on dcache miss. On hit, swap: move the victim cache line
+ * into the dcache and insert the displaced dcache line (if clean) into the VC.
+ * Returns the new dcache line data on hit, NULL on miss.
+ */
+static inline Dcache_Data* victim_cache_access(Op* op, Addr* line_addr) {
+  Addr vc_line_addr, dc_line_addr, dc_repl_addr;
+  Flag repl_line_valid;
+
+  Dcache_Data* vc_data = (Dcache_Data*)cache_access(&dc->victim_cache, op->oracle_info.va, &vc_line_addr, FALSE);
+  if (!vc_data) {
+    STAT_EVENT(op->proc_id, VICTIM_CACHE_MISS);
+    return NULL;
+  }
+
+  /* Peek at the dcache line that would be displaced by this swap */
+  Dcache_Data* repl_data = (Dcache_Data*)get_next_repl_line(&dc->dcache, dc->proc_id, op->oracle_info.va,
+                                                             &dc_repl_addr, &repl_line_valid);
+
+  /* If displaced dcache line is dirty, issue a writeback before proceeding */
+  if (repl_line_valid && repl_data->dirty) {
+    uns repl_proc_id = get_proc_id_from_cmp_addr(dc_repl_addr);
+    if (!new_mem_dc_wb_req(MRT_WB, repl_proc_id, dc_repl_addr, DCACHE_LINE_SIZE, 1, NULL, NULL, unique_count, TRUE))
+      return NULL; /* writeback buffer full — fall through to normal miss */
+    STAT_EVENT(dc->proc_id, DCACHE_WB_REQ_DIRTY);
+    STAT_EVENT(dc->proc_id, DCACHE_WB_REQ);
+  }
+
+  /* Save displaced dcache line for insertion into victim cache (only if clean) */
+  Flag insert_displaced = repl_line_valid && !repl_data->dirty;
+  Dcache_Data saved_displaced = {0};
+  Addr saved_displaced_addr = dc_repl_addr;
+  if (insert_displaced)
+    saved_displaced = *repl_data;
+
+  /* Save victim cache line data before invalidating */
+  Dcache_Data saved_vc = *vc_data;
+
+  /* Insert victim cache line into dcache (evicting the displaced line) */
+  Dcache_Data* new_line = (Dcache_Data*)cache_insert(&dc->dcache, dc->proc_id, op->oracle_info.va,
+                                                      &dc_line_addr, &dc_repl_addr);
+  *new_line = saved_vc;
+  new_line->dirty = FALSE; /* victim cache holds clean copies */
+
+  /* Remove from victim cache */
+  cache_invalidate(&dc->victim_cache, op->oracle_info.va, &vc_line_addr);
+
+  /* Insert displaced dcache line into victim cache */
+  if (insert_displaced) {
+    Addr vc_new_line_addr, vc_new_repl_addr;
+    Dcache_Data* vc_slot = (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, saved_displaced_addr,
+                                                       &vc_new_line_addr, &vc_new_repl_addr);
+    *vc_slot = saved_displaced;
+  }
+
+  *line_addr = dc_line_addr;
+  STAT_EVENT(op->proc_id, VICTIM_CACHE_HIT);
+  return new_line;
+}
+
 static inline void dcache_cacheline_hit(Op* op, Addr line_addr, Dcache_Data* line) {
   /* prefetching handle */
   if (PREF_FRAMEWORK_ON && (PREF_UPDATE_ON_WRONGPATH || !op->off_path)) {
@@ -563,6 +635,7 @@ static inline void dcache_cacheline_hit(Op* op, Addr line_addr, Dcache_Data* lin
   if (!op->off_path) {
     STAT_EVENT(op->proc_id, DCACHE_HIT);
     STAT_EVENT(op->proc_id, DCACHE_HIT_ONPATH);
+    dcache_3c_on_hit(line_addr);
   } else {
     STAT_EVENT(op->proc_id, DCACHE_HIT_OFFPATH);
   }
@@ -633,6 +706,11 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_ONPATH);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD);
+        switch (dcache_3c_classify_miss(line_addr)) {
+          case MISS_3C_COMPULSORY: STAT_EVENT(op->proc_id, DCACHE_MISS_COMPULSORY); break;
+          case MISS_3C_CAPACITY:   STAT_EVENT(op->proc_id, DCACHE_MISS_CAPACITY);   break;
+          case MISS_3C_CONFLICT:   STAT_EVENT(op->proc_id, DCACHE_MISS_CONFLICT);   break;
+        }
       } else {
         STAT_EVENT(op->proc_id, DCACHE_MISS_OFFPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_OFFPATH);
@@ -662,6 +740,11 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_ONPATH);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD);
+        switch (dcache_3c_classify_miss(line_addr)) {
+          case MISS_3C_COMPULSORY: STAT_EVENT(op->proc_id, DCACHE_MISS_COMPULSORY); break;
+          case MISS_3C_CAPACITY:   STAT_EVENT(op->proc_id, DCACHE_MISS_CAPACITY);   break;
+          case MISS_3C_CONFLICT:   STAT_EVENT(op->proc_id, DCACHE_MISS_CONFLICT);   break;
+        }
       } else {
         STAT_EVENT(op->proc_id, DCACHE_MISS_OFFPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_LD_OFFPATH);
@@ -693,6 +776,11 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS_ST_ONPATH);
         op->oracle_info.dcmiss = TRUE;
         STAT_EVENT(op->proc_id, DCACHE_MISS_ST);
+        switch (dcache_3c_classify_miss(line_addr)) {
+          case MISS_3C_COMPULSORY: STAT_EVENT(op->proc_id, DCACHE_MISS_COMPULSORY); break;
+          case MISS_3C_CAPACITY:   STAT_EVENT(op->proc_id, DCACHE_MISS_CAPACITY);   break;
+          case MISS_3C_CONFLICT:   STAT_EVENT(op->proc_id, DCACHE_MISS_CONFLICT);   break;
+        }
       } else {
         STAT_EVENT(op->proc_id, DCACHE_MISS_OFFPATH);
         STAT_EVENT(op->proc_id, DCACHE_MISS_ST_OFFPATH);
@@ -748,6 +836,17 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
    */
   Flag repl_line_valid;
   data = (Dcache_Data*)get_next_repl_line(&dc->dcache, dc->proc_id, req->addr, &repl_line_addr, &repl_line_valid);
+
+  /* Save evicted line for victim cache insertion (only clean lines; must be done before cache_insert overwrites data) */
+  Flag vc_insert_evicted = FALSE;
+  Dcache_Data vc_saved_evicted;
+  Addr vc_saved_evicted_addr = 0;
+  if (VICTIM_CACHE_ENABLE && repl_line_valid && !data->dirty) {
+    vc_saved_evicted = *data;
+    vc_saved_evicted_addr = repl_line_addr;
+    vc_insert_evicted = TRUE;
+  }
+
   if (repl_line_valid && data->dirty) {
     /* need to do a write-back */
     uns repl_proc_id = get_proc_id_from_cmp_addr(repl_line_addr);
@@ -772,6 +871,14 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
   ASSERT(dc->proc_id, req->emitted_cycle);
   ASSERT(dc->proc_id, cycle_count >= req->emitted_cycle);
   ASSERT(dc->proc_id, ((int)req->mlc_hit + (int)req->l1_hit) < 2);
+
+  /* Insert the evicted (clean) dcache line into the victim cache */
+  if (vc_insert_evicted) {
+    Addr vc_line_addr, vc_repl_addr;
+    Dcache_Data* vc_slot = (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, vc_saved_evicted_addr,
+                                                       &vc_line_addr, &vc_repl_addr);
+    *vc_slot = vc_saved_evicted;
+  }
 
   STAT_EVENT(dc->proc_id, DCACHE_FILL);
   INC_STAT_EVENT(dc->proc_id, DATA_LD_CYCLES_ONPATH + req->off_path, cycle_count - req->emitted_cycle);

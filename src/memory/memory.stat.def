@@ -226,6 +226,15 @@ DEF_STAT(  DCACHE_MISS_ST_OFFPATH	   , DIST  , NO_RATIO  )
 
 DEF_STAT(  DCACHE_MISS_WAITMEM             , COUNT , NO_RATIO  ) // DCACHE could not insert request into L2
 
+// 3C on-path dcache miss classification
+DEF_STAT(  DCACHE_MISS_COMPULSORY          , COUNT , NO_RATIO  )
+DEF_STAT(  DCACHE_MISS_CAPACITY            , COUNT , NO_RATIO  )
+DEF_STAT(  DCACHE_MISS_CONFLICT            , COUNT , NO_RATIO  )
+
+// Victim cache
+DEF_STAT(  VICTIM_CACHE_HIT                , COUNT , NO_RATIO  )
+DEF_STAT(  VICTIM_CACHE_MISS               , COUNT , NO_RATIO  )
+
 //Page mode row buffer hit or miss
 DEF_STAT(  MEM_REQ_ROW_BUFFER_HITS	       , DIST  , NO_RATIO  )
 DEF_STAT(  MEM_REQ_ROW_BUFFER_MISSES	   , COUNT , NO_RATIO  )  

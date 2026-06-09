@@ -49,6 +49,7 @@
 #include "bp/gshare.h"
 #include "bp/hybridgp.h"
 #include "bp/tagescl.h"
+#include "bp/twolevel.h"
 #include "frontend/pin_trace_fe.h"
 #include "isa/isa_macros.h"
 #include "libs/cache_lib.h"
@@ -199,8 +200,8 @@ void bp_sched_redirect(Bp_Recovery_Info* bp_recovery_info, Op* op, Counter cycle
 void init_bp_data(uns8 proc_id, uns8 bp_id, Bp_Data* bp_data, Bp_Data* primary_bp_data) {
   uns ii;
   if (SPEC_LEVEL)
-    ASSERTM(proc_id, BP_MECH == TAGE64K_BP || BP_MECH == BIMODAL_BP,
-            "SPEC_LEVEL currently supports BP_MECH=tage64k or bp_mech=bimodal\n");
+    ASSERTM(proc_id, BP_MECH == TAGE64K_BP || BP_MECH == BIMODAL_BP || BP_MECH == TWOLEVEL_BP,
+            "SPEC_LEVEL currently supports BP_MECH=tage64k, bp_mech=bimodal, or bp_mech=twolevel\n");
   ASSERTM(proc_id, BP_MAIN_PREDICTIONS == BP_L0_PREDICTIONS + 1,
           "BP level stats must be contiguous: BP_{L0,MAIN}_PREDICTIONS\n");
   ASSERTM(proc_id, BP_MAIN_MISPRED == BP_L0_MISPRED + 1, "BP level stats must be contiguous: BP_{L0,MAIN}_MISPRED\n");
